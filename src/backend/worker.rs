@@ -13374,6 +13374,42 @@ impl Worker {
         let dir = self.dirs.media_cache_dir();
         let me = self.me();
         let locale = self.locale;
+        // The sticker shows in the chat at once, pending, as a text does; the
+        // upload then sends it under the same id. A sticker whose file cannot
+        // be read here goes the slow way, shown once sent.
+        let early = sticker_shown_at_once(&path).and_then(|mut content| {
+            // The chat's copy, never the picker's own file, which deleting
+            // the message would otherwise take with it.
+            let id = client.generate_message_id().into_string();
+            let copy = media_path(&dir, &chat, &id, "image/webp", None);
+            std::fs::create_dir_all(&dir).ok()?;
+            std::fs::copy(&path, &copy).ok()?;
+            if let Some(media) = content.media_mut() {
+                media.path = Some(copy.clone());
+            }
+            let row = Message {
+                id,
+                chat: chat.clone(),
+                sender: me.clone(),
+                sender_name: None,
+                from_me: true,
+                timestamp: crate::util::now(),
+                content,
+                status: Delivery::Pending,
+                delivered_at: None,
+                read_at: None,
+                quoted: quote.as_ref().map(|(_, shown)| shown.clone()),
+                reactions: Vec::new(),
+                history_order: None,
+                edited: false,
+                mentions: Vec::new(),
+                forwarded: false,
+                thumbnail: None,
+            };
+            let shown = (row.id.clone(), row.timestamp, copy);
+            self.store_message(row, None, None);
+            Some(shown)
+        });
 
         tokio::spawn(async move {
             let outcome = async {
@@ -13385,7 +13421,17 @@ impl Worker {
             }
             .await;
             match outcome {
-                Ok((row, raw)) => {
+                Ok((mut row, raw)) => {
+                    if let Some((id, timestamp, copy)) = early {
+                        row.id = id;
+                        row.timestamp = timestamp;
+                        // The copy shown first stays; the upload's own goes.
+                        if let Some(media) = row.content.media_mut()
+                            && let Some(own) = media.path.replace(copy)
+                        {
+                            let _ = std::fs::remove_file(own);
+                        }
+                    }
                     let _ = commands.send(Command::Outbound {
                         chat,
                         row: Box::new(row),
@@ -13396,7 +13442,8 @@ impl Worker {
                 Err(error) => {
                     let _ = commands.send(Command::Sent {
                         chat,
-                        id: String::new(),
+                        // The bubble already shown turns failed.
+                        id: early.map(|(id, _, _)| id).unwrap_or_default(),
                         error: Some(
                             crate::i18n::gettext(locale, "Could not send the sticker: {error}")
                                 .replace("{error}", &failure_text(locale, &error.to_string())),
@@ -15453,6 +15500,27 @@ async fn prepare_document(
 }
 
 /// Uploads a WebP sticker and builds its message without a library builder.
+/// What a sticker about to be sent shows as before its upload: its own file,
+/// read only as far as its header. `None` when that cannot be read.
+fn sticker_shown_at_once(path: &Path) -> Option<Content> {
+    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let decoder = image::codecs::webp::WebPDecoder::new(file).ok()?;
+    let animated = decoder.has_animation();
+    let (width, height) = image::ImageDecoder::dimensions(&decoder);
+    let size = std::fs::metadata(path).ok().map(|meta| meta.len());
+    let shown = media(
+        Some(&"image/webp".to_owned()),
+        size,
+        Some(width),
+        Some(height),
+    );
+    Some(Content::Sticker {
+        media: shown,
+        animated,
+        audio: None,
+    })
+}
+
 async fn prepare_sticker(client: &Client, bytes: Vec<u8>) -> Result<Prepared, String> {
     let (animated, width, height) = tokio::task::spawn_blocking({
         let bytes = bytes.clone();
